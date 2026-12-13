@@ -16,7 +16,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
 /** Keep renewal fields from login JSON, which are not necessarily Set-Cookie headers. */
-internal fun qqSessionCookie(data: JSONObject, base: String = "", expectedAccount: String? = null): String {
+internal fun qqSessionCookie(
+    data: JSONObject,
+    base: String = "",
+    expectedAccount: String? = null,
+    loginMethod: Int? = null,
+    refreshedAt: Long? = null
+): String {
     val id = listOf("musicid", "str_musicid", "musicId", "userid", "user_id", "uin")
         .firstNotNullOfOrNull { name -> data.optString(name).removePrefix("o").trimStart('0')
             .takeIf { it.isNotEmpty() && it.all(Char::isDigit) } }
@@ -28,7 +34,7 @@ internal fun qqSessionCookie(data: JSONObject, base: String = "", expectedAccoun
         ?: throw QQMusicException(QQMusicException.Kind.REQUEST_FAILED)
     val values = parseQQCookies(base).toMutableMap()
     listOf("openid", "refresh_token", "access_token", "expired_at", "unionid", "refresh_key",
-        "musickeyCreateTime", "keyExpiresIn", "loginType").forEach { name ->
+        "musickeyCreateTime", "keyExpiresIn", "needRefreshKeyIn", "loginType").forEach { name ->
         if (data.has(name) && !data.isNull(name)) values[name] = data.get(name).toString()
     }
     values.putAll(mapOf("musicid" to id, "str_musicid" to id, "qqmusic_uin" to id,
@@ -40,6 +46,15 @@ internal fun qqSessionCookie(data: JSONObject, base: String = "", expectedAccoun
         values.remove("musickeyCreateTime")
         values.remove("keyExpiresIn")
     }
+    if (key != qqMusicKey(base) && !data.has("needRefreshKeyIn")) values.remove("needRefreshKeyIn")
+    if (loginMethod != null) values["tmeLoginMethod"] = loginMethod.toString()
+    if (refreshedAt != null) {
+        values["qq_refreshed_at"] = refreshedAt.toString()
+        if ((data.optLong("musickeyCreateTime") <= 0 || "musickeyCreateTime" !in values) &&
+            (values["keyExpiresIn"]?.toLongOrNull() ?: 0) > 0) {
+            values["musickeyCreateTime"] = refreshedAt.toString()
+        }
+    }
     // Never allow JSON credential values to introduce additional cookie fields or headers.
     if (values.values.any { value -> value.any { it == ';' || it == '\r' || it == '\n' } })
         throw QQMusicException(QQMusicException.Kind.REQUEST_FAILED)
@@ -48,10 +63,15 @@ internal fun qqSessionCookie(data: JSONObject, base: String = "", expectedAccoun
 
 internal fun qqSessionNeedsRefresh(cookie: String, nowSeconds: Long): Boolean {
     val values = parseQQCookies(cookie)
-    val created = values["musickeyCreateTime"]?.toLongOrNull() ?: return false
-    val lifetime = values["keyExpiresIn"]?.toLongOrNull() ?: return false
-    if (created <= 0 || lifetime <= 0 || nowSeconds < created) return false
-    return nowSeconds - created >= lifetime - minOf(600L, lifetime / 10)
+    val created = values["musickeyCreateTime"]?.toLongOrNull()?.takeIf { it in 1..nowSeconds }
+    val lifetime = values["keyExpiresIn"]?.toLongOrNull()?.takeIf { it > 0 }
+    val elapsed = created?.let { nowSeconds - it }
+    if (elapsed != null && lifetime != null && elapsed >= lifetime - minOf(600L, lifetime / 10)) return true
+    val hint = values["needRefreshKeyIn"]?.toLongOrNull()?.takeIf { it > 0 }
+    val refreshed = values["qq_refreshed_at"]?.toLongOrNull()?.takeIf { it in 1..nowSeconds }
+    val hintAnchor = created ?: refreshed
+    if (hintAnchor != null && hint != null && nowSeconds - hintAnchor >= hint) return true
+    return values["tmeLoginMethod"] == "3" && refreshed != null && nowSeconds - refreshed >= 6 * 3600L
 }
 
 /** Serializes renewal and never restores credentials replaced by logout or another login. */
@@ -106,40 +126,105 @@ internal class QQMusicSessionClient(client: OkHttpClient) {
         .followRedirects(false).followSslRedirects(false)
         .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
 
+    suspend fun sendSms(phone: String, areaCode: String, deviceId: String): QQMusicSmsChallenge {
+        require(phone.length in 6..20 && phone.all { it in '0'..'9' })
+        require(areaCode.length in 1..4 && areaCode.all { it in '0'..'9' })
+        val (_, cookie) = request(
+            "SendPhoneAuthCode",
+            JSONObject().put("tmeAppid", "qqmusic").put("areaCode", areaCode).put("phoneNo", phone),
+            androidComm(deviceId), ""
+        )
+        return QQMusicSmsChallenge(phone, cookie)
+    }
+
+    suspend fun signInWithSms(challenge: QQMusicSmsChallenge, code: String, deviceId: String): String {
+        require(code.length in 4..10 && code.all { it in '0'..'9' })
+        val (data, cookie) = request(
+            "Login",
+            JSONObject().put("phoneNo", challenge.phone).put("code", code).put("loginMode", 1),
+            androidComm(deviceId).put("tmeLoginType", 0), challenge.cookie
+        )
+        return qqSessionCookie(data, cookie, loginMethod = 3, refreshedAt = nowSeconds())
+    }
+
     suspend fun renew(cookie: String, deviceId: String): String {
         val account = qqAccountId(cookie)
-        if (account.isBlank() || qqMusicKey(cookie).isBlank())
+        val key = qqMusicKey(cookie)
+        if (account.isBlank() || key.isBlank())
             throw QQMusicException(QQMusicException.Kind.LOGIN_REQUIRED)
         val values = parseQQCookies(cookie)
+        val loginType = qqLoginType(cookie)
+        val loginMethod = values["tmeLoginMethod"]?.toIntOrNull()?.takeIf { it in 1..3 } ?: loginType
         val param = JSONObject().put("openid", values["openid"].orEmpty())
-            .put("access_token", values["access_token"].orEmpty())
             .put("refresh_token", values["refresh_token"].orEmpty())
-            .put("expired_in", values["expired_at"]?.toLongOrNull() ?: 0L)
-            .put("str_musicid", account).put("musicid", account.toLongOrNull() ?: 0L)
-            .put("musickey", qqMusicKey(cookie)).put("unionid", values["unionid"].orEmpty())
-            .put("refresh_key", values["refresh_key"].orEmpty()).put("loginMode", 2)
-        val comm = qqComm(cookie).put("tmeLoginMethod", 3).put("QIMEI", "").put("QIMEI36", "")
-            .put("OpenUDID", deviceId).put("OpenUDID2", deviceId).put("udid", deviceId).put("aid", deviceId)
-            .put("os_ver", "14").put("phonetype", "NeriPlayer").put("rom", "NeriPlayer")
-            .put("devicelevel", "34").put("newdevicelevel", "34")
-        val body = JSONObject().put("comm", comm).put("session", JSONObject()
-            .put("module", "music.login.LoginServer").put("method", "Login").put("param", param))
+            .put("musickey", key).put("refresh_key", values["refresh_key"].orEmpty()).put("loginMode", 2)
+        val comm = androidComm(deviceId).put("tmeLoginType", loginType)
+            .put("tmeLoginMethod", loginMethod).put("qq", account).put("authst", key)
+        if (loginType == 2) {
+            param.put("access_token", values["access_token"].orEmpty())
+                .put("expired_in", values["expired_at"]?.toLongOrNull() ?: 0L)
+            values["access_token"]?.takeIf(String::isNotBlank)?.let { comm.put("psrf_qqaccess_token", it) }
+            values["openid"]?.takeIf(String::isNotBlank)?.let { comm.put("psrf_qqopenid", it) }
+            values["expired_at"]?.takeIf(String::isNotBlank)?.let { comm.put("psrf_access_token_expiresAt", it) }
+        } else {
+            param.put("str_musicid", account).put("unionid", values["unionid"].orEmpty())
+            values["openid"]?.takeIf(String::isNotBlank)?.let { comm.put("wxopenid", it) }
+            values["refresh_token"]?.takeIf(String::isNotBlank)?.let { comm.put("wxrefresh_token", it) }
+        }
+        if (loginType == 2 || loginMethod == 3) param.put("musicid", account.toLongOrNull() ?: 0L)
+        val (data, received) = request("Login", param, comm, cookie)
+        if (data.optInt("loginType") !in 1..2) data.put("loginType", loginType)
+        return qqSessionCookie(data, received, account, loginMethod, nowSeconds())
+    }
+
+    private fun qqLoginType(cookie: String): Int =
+        parseQQCookies(cookie)["loginType"]?.toIntOrNull()?.takeIf { it in 1..2 }
+            ?: if (qqMusicKey(cookie).startsWith("W_X")) 1 else 2
+
+    private fun nowSeconds() = System.currentTimeMillis() / 1000
+
+    private fun androidComm(deviceId: String) = JSONObject()
+        .put("ct", 11).put("cv", 14090008).put("v", 14090008).put("chid", "10003505")
+        .put("tmeAppID", "qqmusic").put("tmeLoginMethod", 3).put("QIMEI", "").put("QIMEI36", "")
+        .put("OpenUDID", deviceId).put("OpenUDID2", deviceId).put("udid", deviceId).put("aid", deviceId)
+        .put("os_ver", "14").put("phonetype", "NeriPlayer").put("rom", "NeriPlayer")
+        .put("devicelevel", "34").put("newdevicelevel", "34")
+
+    private fun requireLoginSuccess(result: JSONObject) {
+        val code = result.optInt("code", -1)
+        if (code == 104400 || code == 104401)
+            throw QQMusicException(QQMusicException.Kind.LOGIN_REQUIRED, code.toString())
+        requireQQSuccess(result)
+    }
+
+    private suspend fun request(
+        method: String, param: JSONObject, comm: JSONObject, cookie: String
+    ): Pair<JSONObject, String> {
+        val body = JSONObject().put("comm", comm).put("phoneLogin", JSONObject()
+            .put("module", "music.login.LoginServer").put("method", method).put("param", param))
         val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-            .header("Cookie", cookie).header("Referer", "https://y.qq.com/")
+            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
+            .header("Referer", "https://y.qq.com/")
             .header("User-Agent", "QQMusic 14090008(android 14)")
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         return http.newCall(request).awaitResponse { response ->
             if (!response.isSuccessful) throw QQMusicException(QQMusicException.Kind.REQUEST_FAILED)
             val root = JSONObject(response.body.string())
-            requireQQSuccess(root)
-            val result = root.optJSONObject("session") ?: throw QQMusicException(QQMusicException.Kind.REQUEST_FAILED)
-            requireQQSuccess(result)
-            val data = result.optJSONObject("data") ?: throw QQMusicException(QQMusicException.Kind.REQUEST_FAILED)
-            val received = Cookie.parseAll(response.request.url, response.headers)
-                .filter { it.expiresAt > System.currentTimeMillis() && it.value.isNotEmpty() }
-                .associate { it.name to it.value }
-            val seed = (parseQQCookies(cookie) + received).entries.joinToString("; ") { "${it.key}=${it.value}" }
-            qqSessionCookie(data, seed, account)
+            requireLoginSuccess(root)
+            val result = root.optJSONObject("phoneLogin") ?: throw QQMusicException(QQMusicException.Kind.REQUEST_FAILED)
+            val data = result.optJSONObject("data") ?: JSONObject()
+            requireLoginSuccess(result)
+            val cookies = parseQQCookies(cookie).toMutableMap()
+            Cookie.parseAll(response.request.url, response.headers).forEach {
+                if (it.expiresAt > System.currentTimeMillis() && it.value.isNotEmpty()) cookies[it.name] = it.value
+                else cookies.remove(it.name)
+            }
+            data to cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
         }
     }
 }
+
+class QQMusicSmsChallenge internal constructor(
+    internal val phone: String,
+    internal val cookie: String
+)

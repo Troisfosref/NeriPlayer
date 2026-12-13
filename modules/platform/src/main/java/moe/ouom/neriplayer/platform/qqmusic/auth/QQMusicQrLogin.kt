@@ -115,7 +115,7 @@ class QQMusicQrLogin(client: OkHttpClient) {
         val result = root.optJSONObject("qrLogin") ?: fail()
         requireQQSuccess(result)
         val data = result.optJSONObject("data") ?: fail()
-        return qqSessionCookie(data.put("loginType", 2), mergeCookies("", response.cookies))
+        return qqSessionCookie(data.put("loginType", 2), mergeCookies("", response.cookies), loginMethod = 2)
     }
 
     private class Reply(val text: String, val cookies: Map<String, String>, val location: String)

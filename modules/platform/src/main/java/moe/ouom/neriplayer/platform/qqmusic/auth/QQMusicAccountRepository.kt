@@ -58,6 +58,14 @@ class QQMusicAccountRepository(context: Context, client: okhttp3.OkHttpClient = 
         synchronized(this@QQMusicAccountRepository) { preferences.getString("cookie", "").orEmpty() }
     }
 
+    suspend fun sendSms(phone: String, areaCode: String): QQMusicSmsChallenge =
+        sessionClient.sendSms(phone, areaCode, deviceId())
+
+    suspend fun signInWithSms(challenge: QQMusicSmsChallenge, code: String) {
+        val credential = sessionClient.signInWithSms(challenge, code, deviceId())
+        save(credential)
+    }
+
     private suspend fun deviceId(): String = withContext(Dispatchers.IO) {
         synchronized(this@QQMusicAccountRepository) {
             preferences.getString("deviceId", null) ?: java.util.UUID.randomUUID().toString().replace("-", "").also {

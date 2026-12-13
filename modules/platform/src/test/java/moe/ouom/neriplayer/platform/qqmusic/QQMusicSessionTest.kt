@@ -47,6 +47,15 @@ class QQMusicSessionTest {
         assertFalse(qqSessionNeedsRefresh("$old; musickeyCreateTime=1; keyExpiresIn=-1",999999))
     }
 
+    @Test fun `SMS honors the server refresh hint and has a fallback without an expiry field`() {
+        val sms = "$old; tmeLoginMethod=3; qq_refreshed_at=1000"
+        val withHint = "$sms; needRefreshKeyIn=1800"
+        assertFalse(qqSessionNeedsRefresh(withHint, 2799))
+        assertTrue(qqSessionNeedsRefresh(withHint, 2800))
+        assertFalse(qqSessionNeedsRefresh(sms, 22599))
+        assertTrue(qqSessionNeedsRefresh(sms, 22600))
+    }
+
     @Test fun `concurrent rejections renew once and reuse the persisted credential`() = runBlocking {
         var stored = old
         var calls = 0
