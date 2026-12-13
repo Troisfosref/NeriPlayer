@@ -9,8 +9,8 @@ group = "moe.ouom.wekit.buildLogic"
 
 repositories {
     google()
-    gradlePluginPortal()
     mavenCentral()
+    gradlePluginPortal()
 }
 
 dependencies {
